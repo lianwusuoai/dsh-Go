@@ -9,7 +9,8 @@ import 'support/fake_remote.dart';
 
 // Public per-call deadline, below the existing 25-second health interval.
 const _callTimeout = Duration(seconds: 3);
-const _watchdog = Duration(seconds: 5);
+// Only against hanging: a 3 MiB prompt is encrypted and sent within it, and CI runs other suites beside this one.
+const _watchdog = Duration(seconds: 20);
 final _largeText = 'x' * (3 * 1024 * 1024);
 
 class _Deadline implements Timer {

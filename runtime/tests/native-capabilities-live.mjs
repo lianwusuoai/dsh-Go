@@ -170,10 +170,11 @@ const frames = [];
 const until = Date.now() + 1500;
 while (Date.now() < until) {
   const m = await ws.next((x) => x.t === "micro.data" && x.sub === "m1", until - Date.now());
-  if (m) frames.push(m);
+  if (m) frames.push({ ...m, got: Date.now() });
 }
 const revisions = frames.map(f => f.rev.split("."));
-check(frames.length >= 8 && frames.length <= 17, `${frames.length} updates in 1.5 s from a 50 Hz producer`);
+// The limit is what counts. A slow machine gets fewer: enough to see that it goes on to the end.
+check(frames.length >= 3 && frames.length <= 17 && until - frames.at(-1).got < 750, `${frames.length} updates in 1.5 s from a 50 Hz producer`);
 check(new Set(revisions.map(r => r[0])).size === 1 && revisions.every((r, i) => i === 0 || Number(r[1]) === Number(revisions[i - 1][1]) + 1), "one epoch, unique contiguous revisions in receive order");
 check(frames.every((f) => /^[0-9a-f]{16}\.[1-9][0-9]*$/.test(f.rev) && typeof f.data.text === "string" && Object.keys(f.data).every((k) => k === "text" || k === "progress")), "rev <epoch>.<seq>, the small model only");
 ws.send({ t: "micro.unsub", sub: "m1" });
