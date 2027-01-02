@@ -23,7 +23,9 @@ test('phone: a chat costs nothing, gets its tools in the same turn, and has them
   const boot = () => spawn(process.execPath, [dsh, 'web', '--patch', patch, '--host', '127.0.0.1', '--port', '0', '--no-open'], { cwd: work, env, stdio: 'ignore' });
   let web = boot();
   const end = async () => {
-    const ending = web, gone = new Promise(resolve => ending.once('exit', resolve)), force = setTimeout(() => ending.kill('SIGKILL'), 5000);
+    const ending = web;
+    if (ending.exitCode !== null || ending.signalCode !== null) return;
+    const gone = new Promise(resolve => ending.once('exit', resolve)), force = setTimeout(() => ending.kill('SIGKILL'), 5000);
     ending.kill();
     await gone;
     clearTimeout(force);

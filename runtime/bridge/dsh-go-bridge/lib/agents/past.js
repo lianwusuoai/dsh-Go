@@ -14,6 +14,7 @@ const HITS = 10, SNIPPETS = 2, SNIPPET = 160, TITLE = 100, FOLDER = 200, MISSED 
 const SCAN_MS = 15_000;
 const MOST = 50, LONG = 2_000, ROOM = 12_000; // messages, characters of one among several, characters in all
 const PAGES_KEPT = 50;
+export const NOWHERE = 1_000; // before a log that was not there is looked for again
 const DAY = 86_400_000, DEVICE_KEPT = 7 * DAY;
 const LABELS = { dsh: 'DSH', claude: 'Claude Code', codex: 'Codex' };
 const DSH = ['dsh', 'dsh-desktop', 'acp:dsh'];
@@ -22,12 +23,12 @@ const KINDS = { dsh: 'dsh', 'dsh-desktop': 'dsh', 'acp:dsh': 'dsh', claude: 'cla
 // One part of the sentence has to say it: a "not" elsewhere in the message is about something else.
 const UNDO = /(?:取消|解除|撤销|关掉|关闭|去掉).{0,12}(?:私密|保密)|(?:私密|保密).{0,6}(?:取消|解除|撤销|关掉|关闭|去掉)|不(?:用|要|再|需要)再?(?:设为|保持)?(?:私密|保密)|(?:改成|改为|改回|设为|设成|变成|恢复).{0,2}公开|(?:turn off|disable|remove|cancel|undo|lift) (?:the |this )?(?:private|privacy)|make .{0,40}(?:public|(?:not|non-?|un)\s?private)|no longer private/i;
 const ASKS = /[?？]|吗|怎么|怎样|为什么|什么|\b(?:what|how|why)\b/i;
-const NOT = /不要|不能|不准|不许|不可|不得|不必|没必要|没说|没让|没叫|勿|无需|无须|别(?![的人])|(?:不|没|没有|未)(?:想|打算|需要?|用)?$|\b(?:not|never|without)\b|n't/i;
-/** In what says it itself: "不公开" and "not public" keep it private. */
-const KEEPS = /[不非未别勿][^私保]{0,4}(?:公开|取消|解除|撤销|关|去掉)|(?:\b(?:not|never|non)|n't)\W*(?:\w+\W+)?public/i;
+/** What asks for it with a "not" of its own; any other "not" up to there turns it round, or may. */
+const NO_MORE = /不(?:用|要|再|需要)再?(?:设为|保持)?(?:私密|保密)|(?:not|non-?|no longer)\s?private/gi;
+const NOT = /[不没未勿无非]|别(?![的人])|\b(?:no|non|not|nor|never|cannot|without|dont)\b|n't/i;
 const undoes = text => (text.replaceAll('’', "'").match(/[^,，。.;；!！\n?？]+[?？]?/g) ?? []).some(part => {
   const said = UNDO.exec(part);
-  return said && !ASKS.test(part) && !NOT.test(part.slice(0, said.index)) && !KEEPS.test(said[0]);
+  return said && !ASKS.test(part) && !NOT.test(part.slice(0, said.index + said[0].length).replace(NO_MORE, ''));
 });
 
 const line = text => String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -42,14 +43,16 @@ const agentOf = key => key.slice(0, key.indexOf('/'));
 const aliasesOf = key => (DSH.includes(agentOf(key)) ? DSH.map(agent => `${agent}/${idOf(key)}`) : [key]);
 /** Who reads, as the holder keeps it: its address would tell another device of a conversation that may be private. */
 const readerOf = key => createHash('sha256').update(`reader ${idOf(key)}`).digest('hex').slice(0, 32);
-/** A private conversation and one it is in touch with, whichever DSH has them open. */
-const pairOf = (key, other) => `${idOf(key)} ${other.replace(/^(?:dsh-desktop|acp:dsh)\//, 'dsh/')}`;
+/** One address for a conversation, whichever DSH has it open. */
+export const sameOf = key => key.replace(/^(?:dsh-desktop|acp:dsh)\//, 'dsh/');
+/** A private conversation and one it is in touch with. */
+const pairOf = (key, other) => `${idOf(key)} ${sameOf(other)}`;
 const after = (row, [time, id]) => row.mtime < time || (row.mtime === time && row.id < id);
 
 const WHY = {
   gone: address => `there is no conversation ${address}; find shows the ones you can read`,
   'no-message': address => `${address} has no such message`,
-  unfinished: address => `${address} is private now, but not all it had going with others could be taken back on disk: some of it may count again after a restart. Tell the person, and mark it once more when the disk can be written`,
+  unfinished: address => `${address} is private now, but not all it had going with others could be taken back on disk: some of it may count again after a restart. Tell the person: once the disk can be written, they ask for it again in that conversation itself, which does the rest. From here it cannot be reached any more`,
   damaged: (_address, on) => `The list of private conversations${on} is damaged, so no saved conversation there can be searched or read for now. Tell the person: in the folder private of DSH Go on that device, files cannot be read. Marking the same conversation private again repairs its file`,
 };
 export const pastError = (code, address, on = '') => coded(code, (Object.hasOwn(WHY, code) ? WHY[code] : WHY.gone)(address, on));
@@ -135,6 +138,24 @@ export class Past {
   }
 
   /**
+   * Whether others may see that it is there. While something is private, one whose log was not found yet may be
+   * its fork: that is held back until it is known, which `know` finds out.
+   */
+  listed(key) {
+    return !this.hidden(key) && (!this.marks.any || !KINDS[agentOf(key)] || this.#known(idOf(key)));
+  }
+
+  /** Held back for now, not for being private. */
+  unsure(key) {
+    return !this.hidden(key) && !this.listed(key);
+  }
+
+  #known(id) {
+    const facts = this.#facts.get(id);
+    return Boolean(facts?.head && facts.parents);
+  }
+
+  /**
    * What a private conversation may do itself. It writes only to whom the person asks it to, which their words show: whether
    * they do ask for it is for the agent to tell. True when such words were needed, which are not for the other one to see.
    */
@@ -163,20 +184,36 @@ export class Past {
   /** Looks up of these, and of what is private, whose forks they are. Cheap once known, and without private ones. */
   async know(keys) {
     if (!this.marks.any) return;
+    const ids = keys.filter(key => !key.includes('@') && KINDS[agentOf(key)]).map(idOf).filter(id => !this.#known(id) && !this.#missed(id));
+    // One made just now is in no older listing; all of them share this one.
+    const rows = ids.length > 0 ? await this.#logs.rows(true) : [];
+    for (const id of new Set(ids)) await this.#learn(id, rows.find(row => row.id === id));
+    // Last: a fork that was just found shows that something was said in its source by now.
     for (const mark of this.marks.all().filter(({ head }) => !head)) {
       // Nothing had been said in it yet when it was marked.
-      const info = await this.#infoOf(mark.id);
+      const row = await this.#logs.row(mark.id), info = row && await this.#info(row);
       if (info?.head) this.marks.set(mark.key, info.head, mark.after);
     }
-    for (const id of keys.filter(key => !key.includes('@')).map(idOf)) if (!this.#facts.get(id)?.head || !this.#facts.get(id).parents) await this.#infoOf(id);
   }
 
   async #infoOf(id, signal) {
-    if (Date.now() - this.#nowhere.get(id) < 5_000) return undefined;
-    const row = await this.#logs.row(id), info = row && await this.#info(row, signal);
+    return this.#missed(id) ? undefined : this.#learn(id, await this.#row(id), signal);
+  }
+
+  #missed(id) {
+    return Date.now() - this.#nowhere.get(id) < NOWHERE;
+  }
+
+  async #learn(id, row, signal) {
+    const info = row && await this.#info(row, signal);
     if (info?.head) this.#nowhere.delete(id);
     else this.#nowhere.set(id, Date.now());
     return info;
+  }
+
+  /** One made just now is not in the listing: that matters while it may be a fork of a private one. */
+  async #row(id) {
+    return await this.#logs.row(id) ?? (this.marks.any ? this.#logs.row(id, true) : undefined);
   }
 
   async #info(row, signal) {
@@ -214,11 +251,12 @@ export class Past {
   async #saved(address, reader, signal) {
     this.#sound();
     if (this.hidden(address) || this.barred(reader, address)) throw pastError('gone', address);
-    const kind = KINDS[agentOf(address)], row = kind && await this.#logs.row(idOf(address));
+    const kind = KINDS[agentOf(address)], row = kind && await this.#row(idOf(address));
+    if (!row && kind && this.marks.any) throw pastError('gone', address);
     if (!row || row.kind !== kind) return undefined;
     await this.know([]);
     const info = await this.#info(row, signal);
-    if (!this.#open(row, info, reader)) throw pastError('gone', address);
+    if (!this.#open(row, info, reader) || (this.marks.any && !info.head)) throw pastError('gone', address);
     return { row, info };
   }
 
@@ -227,12 +265,13 @@ export class Past {
   /** `{hits, next, late}`: a page after `cursor`; `next` where to go on, `late` when time ran out before the page was full. */
   async #search({ query, folder, since, until, cursor }, reader, signal) {
     this.#sound();
-    await this.know([]);
     const words = wordsOf(query ?? '').slice(0, 8), where = fold(line(folder)), ends = Date.now() + this.#scanMs, hits = [];
     const agents = new Set((await this.#peers.around({ passive: true })).agents.map(({ id }) => id)), dsh = DSH.find(id => agents.has(id)) ?? 'dsh';
     const live = new Map(this.#peers.openKeys().map(key => [idOf(key), key]));
+    const rows = await this.#logs.rows();
+    await this.know([]);
     let last = cursor;
-    for (const row of await this.#logs.rows()) {
+    for (const row of rows) {
       if (cursor && !after(row, cursor)) continue;
       if (since !== undefined && row.mtime < since) return { hits };
       if (Date.now() > ends) return { hits, next: last ?? [Number.MAX_SAFE_INTEGER, ''], late: true };
@@ -300,12 +339,14 @@ export class Past {
     }
     if (!saved || (all.length === 0 && !words && at === undefined && before === undefined)) {
       // An agent whose conversations are not kept in a place known here, or nothing was written yet.
-      const read = await this.#peers.messages(address);
+      const read = await Promise.resolve(this.#peers.messages(address)).catch(() => undefined); // its program is closed
       if (!read) throw pastError('gone', address);
       all = read.filter(({ aside }) => !aside).map(item => ({ ...item, text: mask(item.text) }));
       const index = id => { const i = all.findIndex(item => item.id === id); if (i < 0) throw pastError('no-message', address); return i; };
       all = all.slice(at === undefined ? 0 : index(at), before === undefined ? undefined : index(before)).filter(({ text }) => fits(text));
     }
+    // It may have become private while it was read.
+    if (this.hidden(address) || this.barred(reader, address)) throw pastError('gone', address);
     const part = forward ? all.slice(0, most) : all.slice(-most);
     return { text: shown(part, { ...asked, following: forward ? all[most]?.id : undefined, more: all.length > part.length }), title: saved && cut(titleOf(saved.info), TITLE), saved: Boolean(saved) };
   }

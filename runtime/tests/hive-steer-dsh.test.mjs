@@ -102,7 +102,7 @@ async function webStage(t, { desktop = false } = {}) {
   const others = [];
   t.after(async () => {
     await end();
-    await Promise.all(others.map(app => new Promise(resolve => { app.once('exit', resolve); app.kill('SIGKILL'); })));
+    await Promise.all(others.filter(app => app.exitCode === null && app.signalCode === null).map(app => new Promise(resolve => { app.once('exit', resolve); app.kill('SIGKILL'); })));
     await hive.close(); await hub.dispose(); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const agent = desktop ? 'dsh-desktop' : 'dsh';

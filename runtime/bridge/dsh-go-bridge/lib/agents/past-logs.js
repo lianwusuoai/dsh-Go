@@ -85,8 +85,8 @@ export class PastLogs {
   }
 
   /** Every saved conversation, newest first: `{id, kind, file, mtime, size, archived?}`. */
-  rows() {
-    if (this.#rows && Date.now() - this.#rows.at < FRESH) return this.#rows.list;
+  rows(fresh) {
+    if (!fresh && this.#rows && Date.now() - this.#rows.at < FRESH) return this.#rows.list;
     const list = this.#list();
     this.#rows = { at: Date.now(), list };
     return list;
@@ -124,8 +124,8 @@ export class PastLogs {
     return rows.filter(({ mtime }) => mtime !== undefined).sort((a, b) => b.mtime - a.mtime || (a.id < b.id ? 1 : -1));
   }
 
-  async row(id) {
-    return (await this.rows()).find(row => row.id === id);
+  async row(id, fresh) {
+    return (await this.rows(fresh)).find(row => row.id === id);
   }
 
   /** `{title, cwd, createdAt, parent, head, closed}`; undefined when this is no conversation that can be read. */

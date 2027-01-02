@@ -1,7 +1,7 @@
 // Finding and reading saved conversations, here and on other devices, and what keeps the private ones closed.
 // Hosts are real nodes with real stores and logs on disk as DSH, Claude Code and Codex write them; agents are played.
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,7 +67,7 @@ function store(root) {
 }
 
 async function host(t, { agents = ['dsh', 'claude', 'codex'], past = true, scanMs, marks, keep } = {}) {
-  const dataRoot = folder(t), saved = store(dataRoot), sessions = new Map(), opened = [], lefts = new Set();
+  const dataRoot = folder(t), saved = store(dataRoot), sessions = new Map(), opened = [], lefts = new Set(), offline = new Set();
   const node = new Node(`n${Math.random().toString(36).slice(2)}`, { journal: { push() {}, flat: () => [] } });
   const describe = key => sessions.has(key) ? { key, agent: key.split('/')[0], label: key.split('/')[0].toUpperCase(), cwd: '/work', busy: sessions.get(key).busy } : undefined;
   let made = 0;
@@ -77,7 +77,8 @@ async function host(t, { agents = ['dsh', 'claude', 'codex'], past = true, scanM
     open: async (agent, _cwd, id) => { opened.push(id); return open(agent, id); },
     deliver: async (key, id, text) => { const s = sessions.get(key); s.busy = true; s.heard.push(text); s.log.push({ id, who: 'asked', text }); peers.started(key); peers.took(key, id); return { accepted: true }; },
     stop: async () => {}, idle: key => sessions.has(key) && !sessions.get(key).busy, left: key => lefts.has(key),
-    describe, sessions: () => [...sessions.keys()].map(describe), read: key => sessions.get(key)?.log,
+    describe, sessions: () => [...sessions.keys()].map(describe),
+    read: async key => { if (offline.has(key.split('/')[0])) throw new Error(`${key.split('/')[0]} is offline`); return sessions.get(key)?.log; },
     ...(keep ? { resume: async key => { opened.push(key.split('/')[1]); return open(...key.split('/')); } } : {}),
   }]);
   peers.shares = new PeerShares(dataRoot);
@@ -89,7 +90,7 @@ async function host(t, { agents = ['dsh', 'claude', 'codex'], past = true, scanM
   after(t, async () => { others.dispose(); await peers.shares.pending; await rooms.dispose(); });
   await rooms.ready;
   const call = (key, tool, args = {}) => peers.call(key, tool, args);
-  return { node, peers, rooms, others, sessions, saved, opened, open, dir, dataRoot, lefts, call,
+  return { node, peers, rooms, others, sessions, saved, opened, open, dir, dataRoot, lefts, offline, call,
     me: open('claude'), find: function (args) { return call(this.me, 'find', args); }, read: function (args) { return call(this.me, 'read', args); },
     end(key, text) { const s = sessions.get(key); s.busy = false; s.log.push({ id: `s${s.log.length}`, who: 'said', text }); peers.said(key, text); peers.ended(key); peers.rested(key); },
     person(key, text) { const s = sessions.get(key); s.busy = true; const id = `m${s.log.length}`; s.log.push({ id, who: 'asked', text, own: true }); peers.started(key); peers.took(key, id); },
@@ -514,7 +515,8 @@ const STAYS = ['不要让别人看到，这个要保密', '别告诉其他 Agent
   'Do not share this, keep it private', 'This is not for others, it is private', '取消私密会怎么样？',
   '不要取消私密', '先别取消私密', '取消私密吗', '不要公开', '别改成公开', 'don’t turn off private', 'never make it public', 'what if I turn off private', '继续',
   '设为不公开', '把这个对话改成不公开', '改为非公开', '私密不要取消', 'make it not public', 'make it non-public', 'make sure this is never public',
-  '先不取消私密', '我没说要取消私密', '请勿取消私密', '无需取消私密', '没必要取消私密', '不想取消私密', '还没取消私密', '不可取消私密'];
+  '先不取消私密', '我没说要取消私密', '请勿取消私密', '无需取消私密', '没必要取消私密', '不想取消私密', '还没取消私密', '不可取消私密',
+  '没有要求取消私密', '我从来没让你取消私密', '不是要取消私密', '解除限制但不取消私密', 'make sure this is not ever made public', 'no need to turn off private', 'I cannot make this public'];
 test('a message that plainly asks for it opens a private conversation, one that only sounds like it does not', async t => {
   const h = await host(t), key = h.open('dsh', 'p'), wrong = [];
   h.saved.dsh('p', [SECRET]);
@@ -785,4 +787,130 @@ test('a note to an agent by name on another device does not promise that it can 
   const note = await home.call(hid, 'send', { ...args, expect_reply: false });
   assert.match(note, /cannot write back/); assert.doesNotMatch(note, /can write back/);
   assert.match(await home.call(hid, 'send', args), /can write back/);
+});
+
+test('a fork made just now is neither listed nor read, and one that is not known yet is held back until it is', async t => {
+  const h = await host(t), live = (id, text) => { h.sessions.get(h.open('dsh', id)).log.push({ id: '0', who: 'asked', text }); };
+  h.saved.dsh('src', [SECRET, 'ok'], { start: T0 });
+  await h.peers.past.setPrivate('dsh/src', true);
+  await h.find({ query: 'anything' }); // the listing is fresh now, without the fork
+  h.saved.dsh('fork', [SECRET, 'ok'], { start: T0 }); live('fork', SECRET);
+  await assert.rejects(h.read({ from: 'dsh/fork' }), /there is no conversation/);
+  assert.ok(!(await h.call(h.me, 'peers')).includes('dsh/fork'));
+  live('early', SECRET);
+  assert.ok(!(await h.call(h.me, 'peers')).includes('dsh/early'));
+  await assert.rejects(h.read({ from: 'dsh/early' }), /there is no conversation/);
+  await assert.rejects(h.peers.past.about('dsh/early', h.me), /there is no conversation/);
+  h.saved.dsh('early', ['plain words'], { start: T0 + 9 });
+  await until(async () => /dsh\/early: /.test(await h.call(h.me, 'peers')), 'it to be known');
+  assert.match(await h.read({ from: 'dsh/early' }), /plain words/);
+});
+
+test('a fork of one that was marked while empty is private from its first words on', async t => {
+  const h = await host(t), key = h.open('dsh', 'new');
+  h.saved.dsh('new', []);
+  await h.call(key, 'private');
+  await h.find({ query: 'anything' });
+  h.saved.dsh('new', ['papaya one'], { start: T0 + 50, at: T0 + 1 }); h.saved.dsh('new-fork', ['papaya one', 'x'], { start: T0 + 50 });
+  await assert.rejects(h.read({ from: 'dsh/new-fork' }), /there is no conversation/);
+});
+
+test('what is being read while it becomes private is not given out any more', async t => {
+  const h = await host(t), key = h.open('dsh', 'p'), share = await h.peers.shares.grant(key, { to: h.me });
+  for (const from of [`share/${share}`, key]) {
+    const gate = Promise.withResolvers();
+    h.sessions.get(key).log = gate.promise;
+    const reading = told(h.read({ from }));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await h.peers.past.setPrivate(key, true);
+    gate.resolve([{ id: '0', who: 'asked', text: SECRET }]);
+    assert.doesNotMatch(await reading, new RegExp(SECRET));
+    await h.peers.past.setPrivate(key, false);
+  }
+});
+
+test('while its program is closed, a private conversation is answered for like one that does not exist', async t => {
+  const h = await host(t), same = async () => {
+    const [a, b] = [await told(h.read({ from: 'dsh/hid' })), await told(h.read({ from: 'dsh/no1' }))];
+    assert.equal(a.replace('hid', '?'), b.replace('no1', '?')); assert.match(a, /there is no conversation/);
+  };
+  h.offline.add('dsh');
+  await same();
+  await h.peers.past.setPrivate('dsh/hid', true);
+  await same();
+});
+
+test('a cleanup that could not be finished is done by asking again in that conversation, as the person is told', noRoot, async t => {
+  const h = await host(t), key = h.open('dsh', 'p'), file = join(h.dataRoot, 'hive', 'rooms.jsonl');
+  h.person(key, 'go');
+  await h.call(key, 'work', { title: 'Team', with: ['codex'] });
+  const repair = full(file), text = await told(h.call(h.me, 'private', { of: key }));
+  assert.match(text, /in that conversation itself/);
+  await assert.rejects(h.call(key, 'private'), /is private now, but/, 'not done yet');
+  repair();
+  assert.match(await h.call(key, 'private'), /is private now\./);
+  const rows = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(({ seat }) => seat);
+  assert.equal(rows.findLast(({ seat }) => seat === 'dsh').handle, null);
+});
+
+test('one saved conversation has one seat, by whichever address and in whichever list it is named', async t => {
+  const h = await host(t, { agents: ['dsh', 'dsh-desktop', 'claude', 'codex'] });
+  h.saved.dsh('saved', ['x']);
+  const work = args => h.call(h.me, 'work', { title: 'R', ...args });
+  await assert.rejects(work({ with: ['dsh/saved'], invite: ['dsh/saved'] }), /already bound/);
+  await assert.rejects(work({ with: ['dsh/saved', 'dsh-desktop/saved'] }), /already bound/);
+  await assert.rejects(work({ with: ['codex'], invite: ['dsh/saved', 'dsh-desktop/saved'] }), /already bound/);
+  const room = `room/${/room\/(\w+)/.exec(await work({ with: ['dsh/saved'] }))[1]}`;
+  await assert.rejects(h.call(h.me, 'work', { room, invite: ['dsh-desktop/saved'] }), /already bound/);
+});
+
+const listedBy = h => [...h.node.feed('hive').entries.values()].map(([, each]) => each.here).filter(Boolean).at(-1)?.sessions.map(({ key }) => key) ?? [];
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** As after a restart, when nothing was looked up yet; `lists` counts how often all logs are listed. */
+function afresh(h) {
+  const count = { lists: 0 };
+  h.peers.past = new Past({ peers: h.peers, dataRoot: h.dataRoot, marks: new PrivateMarks(h.dir), logs: new PastLogs(() => { count.lists += 1; return h.saved.homes; }) });
+  return count;
+}
+
+test('while something is private, others that sleep in a room are still shown after a restart', async t => {
+  const h = await host(t), nap = h.open('dsh', 'nap'), hid = h.open('dsh', 'hid');
+  h.saved.dsh('src', [SECRET], { start: T0 }); h.saved.dsh('hid', [SECRET, 'x'], { start: T0 }); h.saved.dsh('nap', ['plain words'], { start: T0 + 9 });
+  await h.call(h.me, 'work', { title: 'Team', with: [nap, hid] });
+  for (const key of [nap, hid]) { h.peers.gone(key); h.sessions.delete(key); }
+  new PrivateMarks(h.dir).set('dsh/src', (await new PastLogs(() => h.saved.homes).info(await new PastLogs(() => h.saved.homes).row('src'))).head);
+  afresh(h);
+  h.rooms.look();
+  await pause(400);
+  assert.ok(listedBy(h).includes(nap)); assert.ok(!listedBy(h).includes(hid));
+});
+
+test('a conversation held back for now is shown once it is known, though nothing more happens in it', async t => {
+  const h = await host(t);
+  h.saved.dsh('src', [SECRET], { start: T0 });
+  await h.peers.past.setPrivate('dsh/src', true);
+  const quick = h.open('dsh', 'quick'), fork = h.open('dsh', 'fork');
+  h.rooms.look();
+  await pause(400);
+  assert.ok(!listedBy(h).includes(quick));
+  h.saved.dsh('quick', ['plain words'], { start: T0 + 9 }); h.saved.dsh('fork', [SECRET, 'x'], { start: T0 });
+  await until(() => listedBy(h).includes(quick), 'it to be shown');
+  assert.ok(!listedBy(h).includes(fork));
+});
+
+test('conversations whose logs are nowhere share one look at the disk, and one more after each event', async t => {
+  const h = await host(t);
+  h.saved.dsh('src', [SECRET], { start: T0 });
+  await h.peers.past.setPrivate('dsh/src', true);
+  await pause(1_500);
+  for (let i = 0; i < 12; i++) h.open('dsh', `lost-${i}`);
+  const count = afresh(h);
+  await h.peers.past.know(h.peers.allKeys());
+  assert.equal(count.lists, 1);
+  await pause(1_100);
+  count.lists = 0;
+  h.rooms.look();
+  await pause(4_000);
+  assert.equal(count.lists, 2);
+  await h.rooms.dispose();
 });

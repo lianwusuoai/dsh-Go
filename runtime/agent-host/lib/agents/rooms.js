@@ -27,7 +27,7 @@ import { homedir, hostname } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { before, RoomLog } from '../hive/room.js';
 import { AgentError } from './errors.js';
-import { pastError } from './past.js';
+import { NOWHERE, pastError, sameOf } from './past.js';
 import { missingPeerSession, PeerError, STILL, unbounded } from './peers.js';
 import { followRoom, RoomStreams } from './room-sync.js';
 import { renderBoard, taskReport } from './room-view.js';
@@ -244,6 +244,8 @@ export class Rooms {
   #lookAgain = false;
   #pendingDiscover = false;
   #again;
+  #event = false; // something happened since who is here was last told
+  #later; // one more look at what was held back
   #dataRoot;
 
   constructor({ node, peers, dataRoot, logger, phone = false, card }) {
@@ -574,6 +576,7 @@ export class Rooms {
     this.#disposed = true;
     clearTimeout(this.#looking);
     clearTimeout(this.#again);
+    clearTimeout(this.#later);
     for (const room of this.#rooms.values()) {
       clearImmediate(room.offering);
       room.offering = undefined;
@@ -1078,9 +1081,10 @@ export class Rooms {
 
   // ── who is here ────────────────────────────────────────────────────────────
 
-  /** Somebody came, went, started or stopped: tell whoever follows `hive`, once it settles. */
-  look({ discover = false } = {}) {
+  /** Somebody came, went, started or stopped: tell whoever follows `hive`, once it settles. `event`: not for the clock alone. */
+  look({ discover = false, event = true } = {}) {
     if (this.#disposed) return;
+    if (event) this.#event = true;
     if (discover) this.#pendingDiscover = true;
     if (this.#telling) {
       this.#lookAgain = true;
@@ -1099,7 +1103,7 @@ export class Rooms {
           if (!this.#disposed && (this.#lookAgain || this.#pendingDiscover)) {
             const againDiscover = this.#pendingDiscover;
             this.#lookAgain = false;
-            this.look({ discover: againDiscover });
+            this.look({ discover: againDiscover, event: false });
           }
         });
     };
@@ -1114,6 +1118,8 @@ export class Rooms {
   async #tellHere(discover = false) {
     await this.#loaded;
     if (this.#disposed) return;
+    const event = this.#event;
+    this.#event = false;
     const { agents, sessions } = await this.#peers.around({ passive: true });
     if (this.#disposed) return;
     // A seat's session is its own while it sleeps too: closed to make room, or not opened since the host came back.
@@ -1124,7 +1130,7 @@ export class Rooms {
       if (room.log.deleted) continue;
       for (const seat of room.seats.values()) {
         const key = seat.key ?? seat.handle;
-        if (seat.node !== this.#self || !key || this.#peers.past?.hidden(key)) continue;
+        if (seat.node !== this.#self || !key || this.#peers.past?.listed(key) === false) continue;
         const previous = seats.get(key);
         if (previous) {
           const active = this.#peers.activeRoom(key);
@@ -1153,7 +1159,15 @@ export class Rooms {
     const here = { id: this.#self, features: { receipts: 1, seatSession: 1, bodies: 1, roomSync: 1, boardArchive: 1, menus: 1, later: 1, with: 1, modes: 1, wakes: 1, ...(this.#peers.post?.kept ? { post: 1 } : {}), ...(this.#peers.past ? { find: 1 } : {}) }, name: !host || /^localhost\b/i.test(host) ? `device ${this.#self}` : host, ...(this.#phone ? { phone: true } : {}), files: FILE_LIMITS, ...(this.card?.value ? { card: this.card.value } : {}), agents, sessions: [...sessions.map(session => ({ ...session, ...seatOf(session.key) })), ...asleep] }, text = JSON.stringify(here);
     // Who falls silent says nothing that would make anybody look.
     clearTimeout(this.#again);
-    if (sessions.some(({ busy }) => busy)) (this.#again = setTimeout(() => this.look(), STILL / 3)).unref?.();
+    if (sessions.some(({ busy }) => busy)) (this.#again = setTimeout(() => this.look({ event: false }), STILL / 3)).unref?.();
+    // What is held back may be known in a moment, with nothing more happening in it. One look for each event: some never are.
+    if (event) {
+      clearTimeout(this.#later);
+      const { past } = this.#peers;
+      if (past && [...this.#peers.allKeys(), ...this.asleep().map(({ key }) => key)].some(key => past.unsure(key))) {
+        (this.#later = setTimeout(() => this.look({ event: false }), NOWHERE)).unref?.();
+      }
+    }
     if (text !== this.#here) {
       this.#here = text;
       this.#node.feed('hive').append({ here }, { k: 'here', x: 'here' });
@@ -1372,7 +1386,7 @@ export class Rooms {
     for (const room of this.#rooms.values()) {
       if (room.log.deleted) continue;
       for (const seat of room.seats.values()) {
-        if (seat.node === this.#self && (seat.handle === key || seat.key === key || seat.requested === key)) {
+        if (seat.node === this.#self && (seat.handle === key || seat.key === key || seat.requested === key || (seat.unkept === key && !seat.handle))) {
           targets.push([room, seat]);
         }
       }
@@ -1382,13 +1396,15 @@ export class Rooms {
     for (const [room, seat] of targets) {
       if (seat.key) this.#peers.halt(seat.key, room.ctx);
       const hadHistory = room.log.all().some(record => record.say || record.add || record.task);
-      Object.assign(seat, { key: undefined, handle: undefined, at: undefined, requested: undefined, lastBoard: undefined, out: false, ...(hadHistory ? { lost: true } : {}) });
+      Object.assign(seat, { key: undefined, handle: undefined, at: undefined, requested: undefined, unkept: key, lastBoard: undefined, out: false, ...(hadHistory ? { lost: true } : {}) });
       this.#passed(room, seat);
       if (room.finishing?.seat === seat.id) room.finishing = undefined;
       room.told.delete(seat.id);
       rows.push({ room: room.id, seat: seat.id, handle: null, cwd: null });
     }
+    // Asked again after this failed, it has to be written down still.
     await this.#store('rooms.jsonl', rows);
+    for (const [, seat] of targets) if (seat.unkept === key) seat.unkept = undefined;
     this.#saveState();
     this.look();
     return targets.length;
@@ -1868,6 +1884,7 @@ export class Rooms {
       if (1 + begin.specs.length + invited.length > MAX_SEATS) {
         throw new PeerError(`a room can have at most ${MAX_SEATS} active members`);
       }
+      this.#apart([{ session: key }, ...begin.specs.map(({ host, key: open, session }) => ({ host, session: open ?? session })), ...invited]);
       const { room, result: { said, seatId } } = await this.#transact(null, () => {
         const tx = this.#stage(shortId());
         tx.put(begin.agent, { open: { title: begin.title.slice(0, 120), cwd: begin.cwd } });
@@ -2013,7 +2030,7 @@ export class Rooms {
 
   /** One conversation has one seat in a room; its name alone does not tell it from one on another device. */
   #apart(items, { log, seats } = { seats: new Map() }) {
-    const nameOf = (host, session) => `${session}@${host ?? this.#self}`, used = new Set();
+    const nameOf = (host, session) => `${sameOf(session)}@${host ?? this.#self}`, used = new Set();
     for (const { id, node, key, handle, requested, session } of seats.values()) {
       const own = node === this.#self ? key ?? handle ?? requested : log.all().some(({ seatRebind }) => seatRebind?.seat === id && seatRebind.reset) ? undefined : session;
       if (own) used.add(nameOf(node, own));

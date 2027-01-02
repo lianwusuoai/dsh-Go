@@ -192,7 +192,7 @@ export class Peers {
 
   async around({ passive = false } = {}) {
     const agents = (await Promise.all(this.#drivers.map(driver => driver.agents({ passive }).catch(() => [])))).flat();
-    await this.past?.know(this.allKeys());
+    await this.past?.know([...this.allKeys(), ...(this.rooms?.asleep?.() ?? []).map(({ key }) => key)]);
     const sessions = this.#seen().map(session => {
       const { heard } = this.#parties.get(session.key)?.turn ?? {}, doing = this.#doing(session.key), modes = session.modes ?? this.describe(session.key)?.modes, still = session.busy && !session.waiting && Date.now() - heard > STILL;
       return { ...session, ...(doing ? { doing } : {}), ...(modes ? { modes } : {}), ...(still ? { still: heard } : {}) };
@@ -582,7 +582,7 @@ export class Peers {
     await this.past?.know([...this.allKeys(), ...sleeping.map(({ key }) => key)]);
     const sessions = this.#seen().filter(({ key }) => key !== me);
     const liveKeys = new Set([me, ...sessions.map(({ key }) => key)]);
-    const asleep = sleeping.filter(({ key }) => !liveKeys.has(key) && !this.past?.hidden(key));
+    const asleep = sleeping.filter(({ key }) => !liveKeys.has(key) && (this.past?.listed(key) ?? true));
     // A seat stays known while the program its agent runs in is closed: nothing can be sent to it then.
     const remoteSessions = (this.others?.sessions?.() ?? []).filter(({ key }) => this.describe(key));
     const rooms = this.rooms?.mine(me) ?? [];
@@ -608,7 +608,7 @@ export class Peers {
 
   /** The sessions here that are not private. */
   #seen() {
-    return this.#drivers.flatMap(driver => driver.sessions()).filter(({ key }) => !this.past?.hidden(key));
+    return this.#drivers.flatMap(driver => driver.sessions()).filter(({ key }) => this.past?.listed(key) ?? true);
   }
 
   allKeys() {
@@ -1090,11 +1090,13 @@ export class Peers {
   async shared(id, who, { count, before, reader }) {
     const { session, since } = await this.shares.find(id, who), driver = this.#driver(session);
     await this.past?.know([session]);
-    if (this.past?.hidden(session) || this.past?.barred(reader, session)) throw shareError('not-shared', `share/${id}`);
+    const mayRead = () => { if (this.past?.hidden(session) || this.past?.barred(reader, session)) throw shareError('not-shared', `share/${id}`); };
+    mayRead();
     // A DSH conversation that is closed, or joined the hive again, can only be read from where it was shared.
     const attempt = async read => { try { return await read(); } catch { return undefined; } };
     const said = (since !== undefined && driver?.recall && await attempt(() => driver.recall(session, Number(since))))
       || await attempt(() => driver?.read(session));
+    mayRead(); // it may have become private meanwhile
     if (!said) throw shareError('gone', `share/${id}`);
     const read = said.filter(({ aside }) => !aside).map(item => ({ ...item, text: mask(item.text) }));
     if (before !== undefined && !read.some(item => item.id === before)) throw shareError('no-message', `share/${id}`);
